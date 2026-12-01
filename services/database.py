@@ -9,6 +9,8 @@ from config import SUPABASE_URL, SUPABASE_KEY
 # Render's default filesystem is ephemeral. Set DATABASE_PATH to a mounted
 # persistent disk (for example /var/data/bot_database.db) in production.
 DB_PATH = os.getenv("DATABASE_PATH", "downloads/bot_database.db")
+POSTGRES_URL = os.getenv("KHOJI_POSTGRES_URL")
+SQL_PARAM = "%s" if POSTGRES_URL else "?"
 DURABLE_DATABASE_URL = os.getenv("DURABLE_DATABASE_URL")
 DURABLE_DATABASE_TOKEN = os.getenv("DURABLE_DATABASE_TOKEN")
 durable_database_opener = build_opener(ProxyHandler({}))
@@ -42,6 +44,13 @@ def _api(path, method="GET", payload=None, params=""):
 
 @contextmanager
 def get_connection():
+    if POSTGRES_URL:
+        import psycopg
+
+        with psycopg.connect(POSTGRES_URL, connect_timeout=5) as conn:
+            yield conn
+        return
+
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     try:
@@ -58,9 +67,10 @@ def init_db():
         return
     with get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute('''
+        user_id_type = "BIGINT" if POSTGRES_URL else "INTEGER"
+        cursor.execute(f'''
             CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
+                user_id {user_id_type} PRIMARY KEY,
                 username TEXT,
                 joined_at DATE,
                 downloads_count INTEGER DEFAULT 0
@@ -84,9 +94,9 @@ def add_user(user_id: int, username: str = None):
     with get_connection() as conn:
         cursor = conn.cursor()
         today = datetime.now().strftime("%Y-%m-%d")
-        cursor.execute('''
+        cursor.execute(f'''
             INSERT INTO users (user_id, username, joined_at, downloads_count)
-            VALUES (?, ?, ?, 0)
+            VALUES ({SQL_PARAM}, {SQL_PARAM}, {SQL_PARAM}, 0)
             ON CONFLICT(user_id) DO UPDATE SET
             username = COALESCE(excluded.username, users.username)
         ''', (user_id, username, today))
@@ -107,10 +117,10 @@ def increment_download(user_id: int):
     init_db()
     with get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute('''
+        cursor.execute(f'''
             UPDATE users 
             SET downloads_count = downloads_count + 1 
-            WHERE user_id = ?
+            WHERE user_id = {SQL_PARAM}
         ''', (user_id,))
         conn.commit()
 
@@ -128,7 +138,7 @@ def get_user_and_global_stats(user_id: int):
         cursor = conn.cursor()
         
         # Foydalanuvchining shaxsiy yuklab olishlari
-        cursor.execute('SELECT downloads_count FROM users WHERE user_id = ?', (user_id,))
+        cursor.execute(f'SELECT downloads_count FROM users WHERE user_id = {SQL_PARAM}', (user_id,))
         user_row = cursor.fetchone()
         user_downloads = user_row[0] if user_row else 0
         
@@ -162,7 +172,7 @@ def get_stats():
         total_users = cursor.fetchone()[0]
 
         today = datetime.now().strftime("%Y-%m-%d")
-        cursor.execute('SELECT COUNT(*) FROM users WHERE joined_at = ?', (today,))
+        cursor.execute(f'SELECT COUNT(*) FROM users WHERE joined_at = {SQL_PARAM}', (today,))
         today_users = cursor.fetchone()[0]
 
         cursor.execute('SELECT SUM(downloads_count) FROM users')
