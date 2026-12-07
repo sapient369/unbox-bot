@@ -212,8 +212,8 @@ async def handle_links(message: Message):
                     )
                     return
 
-                if file_path == source_path and streaming:
-                    preparation_status = f"🎬 Asl video tekshirildi ({preparation_seconds:.1f} soniya)\n"
+                if file_path == source_path:
+                    preparation_status = f"🎬 Asl video yuboriladi ({preparation_seconds:.1f} soniya)\n"
                 else:
                     preparation_status = f"⚙️ Video tayyorlandi ({preparation_seconds:.1f} soniya)\n"
 
@@ -237,7 +237,7 @@ async def handle_links(message: Message):
                 sent = await message.answer_video(
                     video=file, supports_streaming=streaming, **dimensions, **send_options,
                 )
-                cache_value = (sent.video.file_id, "video", streaming) if sent and sent.video else None
+                cache_value = (sent.video.file_id, "video", streaming) if dimensions and sent and sent.video else None
             upload_seconds = monotonic() - upload_at
     except Exception:
         logging.exception("Media download/preparation/upload failed: platform=%s", platform)

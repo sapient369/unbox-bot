@@ -1,5 +1,6 @@
 import asyncio
 import json
+import subprocess
 from contextlib import chdir
 import tempfile
 import unittest
@@ -268,6 +269,43 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(command[command.index("-c:a") + 1], audio_encoder)
                     if video_encoder == "libx264":
                         self.assertEqual(command[command.index("-preset") + 1], "superfast")
+
+    def test_timed_out_probe_recovers_original_display_dimensions_from_headers(self):
+        header = SimpleNamespace(stdout=json.dumps({"streams": [{
+            "codec_type": "video", "width": 720, "height": 576,
+            "sample_aspect_ratio": "16:15", "side_data_list": [{"rotation": -90}],
+        }]}))
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "video.mp4"
+            source.write_bytes(b"original")
+            with patch.object(converter.subprocess, "run", side_effect=[
+                subprocess.TimeoutExpired("ffprobe", 3), header,
+            ]) as run:
+                result = converter.prepare_video(str(source))
+            self.assertEqual(result, (str(source), {"width": 576, "height": 768}, False))
+            self.assertEqual(source.read_bytes(), b"original")
+            self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [3, 2])
+            self.assertIn("-nofind_stream_info", run.call_args.args[0])
+
+    def test_transcode_timeout_sends_original_with_dimensions_and_removes_partial(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "video.mp4"
+            source.write_bytes(b"original")
+
+            def timeout_encode(args, *, timeout, **kwargs):
+                self.assertLessEqual(timeout, 12)
+                Path(args[-1]).write_bytes(b"partial output")
+                raise subprocess.TimeoutExpired(args[0], timeout)
+
+            video = {"width": 720, "height": 1280, "codec_name": "vp9"}
+            with (
+                patch.object(converter, "_probe", return_value=({}, video, ["aac"])),
+                patch.object(converter.subprocess, "run", side_effect=timeout_encode) as run,
+            ):
+                result = converter.prepare_video(str(source))
+            self.assertEqual(result, (str(source), {"width": 720, "height": 1280}, False))
+            run.assert_called_once()
+            self.assertEqual(list(source.parent.iterdir()), [source])
 
     def test_instagram_cache_key_keeps_shortcode_case(self):
         key = media.media_cache_key("https://www.instagram.com/reel/Ab1/?igsh=tracking", "instagram")

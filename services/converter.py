@@ -3,22 +3,29 @@ import logging
 import os
 import subprocess
 from fractions import Fraction
+from time import monotonic
 
 
 TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024
+PROBE_TIMEOUT = 3
+HEADER_PROBE_TIMEOUT = 2
+REMUX_TIMEOUT = 3
+TRANSCODE_TIMEOUT = 12
 
 
-def _probe(path):
+def _probe(path, *, headers_only=False):
+    options = ["-nofind_stream_info"] if headers_only else ["-probesize", "1M", "-analyzeduration", "1000000"]
+    timeout = HEADER_PROBE_TIMEOUT if headers_only else PROBE_TIMEOUT
     try:
         output = subprocess.run(
             [
-                "ffprobe", "-v", "error", "-show_entries",
+                "ffprobe", "-v", "error", *options, "-show_entries",
                 "stream=codec_type,codec_name,pix_fmt,level,width,height,sample_aspect_ratio:"
                 "stream_side_data=rotation:stream_tags=rotate:stream_disposition=attached_pic:"
                 "format=format_name:format_tags=major_brand",
                 "-of", "json", path,
             ],
-            capture_output=True, text=True, timeout=8, check=True,
+            capture_output=True, text=True, timeout=timeout, check=True,
         )
         info = json.loads(output.stdout)
         streams = info["streams"]
@@ -29,22 +36,25 @@ def _probe(path):
         )
         audio = [stream.get("codec_name") for stream in streams if stream.get("codec_type") == "audio"]
         return info.get("format", {}), video, audio
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
-        logging.warning("Could not inspect the video for Telegram.")
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as error:
+        logging.warning("Video %s probe failed (%s).",
+                        "header" if headers_only else "stream", type(error).__name__)
         return {}, {}, []
 
 
 def _display_dimensions(stream):
+    if not stream:
+        return {}
     try:
         width, height = int(stream["width"]), int(stream["height"])
-        aspect = stream.get("sample_aspect_ratio", "1:1")
+        aspect = stream.get("sample_aspect_ratio") or "1:1"
         if aspect not in ("N/A", "0:1"):
             width = round(width * Fraction(aspect.replace(":", "/")))
         rotation = next(
             (item["rotation"] for item in stream.get("side_data_list", []) if "rotation" in item),
             stream.get("tags", {}).get("rotate", 0),
         )
-        if abs(int(rotation)) % 180 == 90:
+        if abs(int(rotation or 0)) % 180 == 90:
             width, height = height, width
         if width > 0 and height > 0:
             return {"width": width, "height": height}
@@ -79,29 +89,35 @@ def _convert_video(path, copy_video, copy_audio):
         "-c:v", "libx264", "-profile:v", "main", "-level", "3.1",
         "-crf", "24", "-pix_fmt", "yuv420p", "-threads", "1",
     ]
-    modes = []
-    if copy_video:
-        modes.append(("-c:v", "copy"))
-    modes.extend((*encoding, "-preset", preset) for preset in ("superfast", "veryfast"))
+    modes = (("-c:v", "copy"),) if copy_video else (
+        (*encoding, "-preset", "superfast"), (*encoding, "-preset", "veryfast"),
+    )
+    budget = REMUX_TIMEOUT if copy_video else TRANSCODE_TIMEOUT
+    deadline = monotonic() + budget
 
     for options in modes:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
         cmd = [
             "ffmpeg", "-nostdin", "-y", "-i", path, "-map", "0:V:0", "-map", "0:a:0?",
             *options, *audio_options, "-movflags", "+faststart", output_path,
         ]
         try:
-            result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-            if result.returncode == 0 and os.path.exists(output_path):
-                size = os.path.getsize(output_path)
-                if size > 0 and (size <= TELEGRAM_UPLOAD_LIMIT or options[-1] == "veryfast"):
-                    return output_path
-            # A smaller preset can help an oversized result, but won't fix a timed-out encode.
-            if options[-1] == "superfast" and result.returncode:
-                break
+            result = subprocess.run(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=remaining,
+            )
+        except subprocess.TimeoutExpired:
+            logging.warning("Video preparation reached its %s-second FFmpeg budget.", budget)
+            break
         except (OSError, subprocess.SubprocessError) as error:
-            logging.warning("iOS konvertatsiyada xatolik: %s", error)
-            if options[-1] == "superfast":
-                break
+            logging.warning("Video preparation could not run FFmpeg (%s).", type(error).__name__)
+            break
+        if result.returncode:
+            logging.warning("FFmpeg could not prepare the video (exit code %s).", result.returncode)
+            break
+        if os.path.exists(output_path) and 0 < os.path.getsize(output_path) <= TELEGRAM_UPLOAD_LIMIT:
+            return output_path
 
     if os.path.exists(output_path):
         os.remove(output_path)
@@ -115,6 +131,11 @@ def prepare_video(path: str) -> tuple[str, dict[str, int], bool]:
 
     container, video, audio = _probe(path)
     dimensions = _display_dimensions(video)
+    if not dimensions:
+        # A slow stream probe can still leave usable rotation and size in the file headers.
+        _, header_video, _ = _probe(path, headers_only=True)
+        return path, _display_dimensions(header_video), False
+
     size = os.path.getsize(path)
     compatible_video = (
         size <= TELEGRAM_UPLOAD_LIMIT
@@ -135,5 +156,13 @@ def prepare_video(path: str) -> tuple[str, dict[str, int], bool]:
     output = _convert_video(path, copy_video=compatible_video, copy_audio=not audio or audio[0] == "aac")
     if output == path:
         return path, dimensions, False
-    _, converted_video, _ = _probe(output)
-    return output, _display_dimensions(converted_video), True
+    if compatible_video:
+        return output, dimensions, True
+
+    _, converted_video, _ = _probe(output, headers_only=True)
+    converted_dimensions = _display_dimensions(converted_video)
+    if converted_dimensions:
+        return output, converted_dimensions, True
+
+    os.remove(output)
+    return path, dimensions, False
