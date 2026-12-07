@@ -73,27 +73,35 @@ def _has_fast_start(path, file_size):
 
 def _convert_video(path, copy_video, copy_audio):
     output_path = os.path.splitext(path)[0] + "_ios.mp4"
+    audio_options = ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "128k"]
     encoding = [
         "-vf", "scale='trunc(min(720,iw)/2)*2':-2",
         "-c:v", "libx264", "-profile:v", "main", "-level", "3.1",
-        "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-threads", "1",
+        "-crf", "24", "-pix_fmt", "yuv420p", "-threads", "1",
     ]
-    modes = [encoding]
+    modes = []
     if copy_video:
-        audio_options = ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "128k"]
-        modes.insert(0, ["-map", "0:V:0", "-map", "0:a:0?", "-c:v", "copy", *audio_options])
+        modes.append(("-c:v", "copy"))
+    modes.extend((*encoding, "-preset", preset) for preset in ("superfast", "veryfast"))
 
     for options in modes:
-        cmd = ["ffmpeg", "-y", "-i", path, *options, "-movflags", "+faststart", output_path]
+        cmd = [
+            "ffmpeg", "-nostdin", "-y", "-i", path, "-map", "0:V:0", "-map", "0:a:0?",
+            *options, *audio_options, "-movflags", "+faststart", output_path,
+        ]
         try:
             result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
             if result.returncode == 0 and os.path.exists(output_path):
                 size = os.path.getsize(output_path)
-                if size > 0 and (options is encoding or size <= TELEGRAM_UPLOAD_LIMIT):
+                if size > 0 and (size <= TELEGRAM_UPLOAD_LIMIT or options[-1] == "veryfast"):
                     return output_path
+            # A smaller preset can help an oversized result, but won't fix a timed-out encode.
+            if options[-1] == "superfast" and result.returncode:
+                break
         except (OSError, subprocess.SubprocessError) as error:
             logging.warning("iOS konvertatsiyada xatolik: %s", error)
+            if options[-1] == "superfast":
+                break
 
     if os.path.exists(output_path):
         os.remove(output_path)

@@ -3,6 +3,7 @@ import os
 from contextlib import contextmanager
 from datetime import datetime
 import json
+from time import time
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 from config import SUPABASE_URL, SUPABASE_KEY
 
@@ -11,6 +12,7 @@ from config import SUPABASE_URL, SUPABASE_KEY
 DB_PATH = os.getenv("DATABASE_PATH", "downloads/bot_database.db")
 POSTGRES_URL = os.getenv("KHOJI_POSTGRES_URL")
 SQL_PARAM = "%s" if POSTGRES_URL else "?"
+MEDIA_CACHE_TTL = 7 * 24 * 60 * 60
 DURABLE_DATABASE_URL = os.getenv("DURABLE_DATABASE_URL")
 DURABLE_DATABASE_TOKEN = os.getenv("DURABLE_DATABASE_TOKEN")
 durable_database_opener = build_opener(ProxyHandler({}))
@@ -77,6 +79,50 @@ def init_db():
             )
         ''')
         conn.commit()
+
+def init_media_cache():
+    if not POSTGRES_URL:
+        return
+    with get_connection() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS media_cache (
+                bot_id BIGINT NOT NULL,
+                chat_id BIGINT NOT NULL,
+                link_hash TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('photo', 'video')),
+                streaming BOOLEAN NOT NULL,
+                expires_at BIGINT NOT NULL,
+                PRIMARY KEY (bot_id, chat_id, link_hash)
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS media_cache_expiry ON media_cache (expires_at)")
+
+
+def get_cached_media(bot_id, chat_id, link_hash):
+    if not POSTGRES_URL:
+        return None
+    with get_connection() as conn:
+        return conn.execute("""
+            SELECT file_id, kind, streaming FROM media_cache
+            WHERE bot_id = %s AND chat_id = %s AND link_hash = %s AND expires_at > %s
+        """, (bot_id, chat_id, link_hash, int(time()))).fetchone()
+
+
+def save_cached_media(bot_id, chat_id, link_hash, file_id, kind, streaming):
+    if not POSTGRES_URL:
+        return
+    now = int(time())
+    with get_connection() as conn:
+        conn.execute("DELETE FROM media_cache WHERE expires_at <= %s", (now,))
+        conn.execute("""
+            INSERT INTO media_cache (bot_id, chat_id, link_hash, file_id, kind, streaming, expires_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (bot_id, chat_id, link_hash) DO UPDATE SET
+                file_id = excluded.file_id, kind = excluded.kind,
+                streaming = excluded.streaming, expires_at = excluded.expires_at
+        """, (bot_id, chat_id, link_hash, file_id, kind, streaming, now + MEDIA_CACHE_TTL))
+
 
 def add_user(user_id: int, username: str = None):
     if not user_id:

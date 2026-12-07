@@ -3,7 +3,7 @@ import asyncio
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from time import monotonic
-from services.links import extract_link
+from services.links import extract_link, media_cache_key
 import logging
 from aiogram import Router, F, types
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
@@ -15,7 +15,9 @@ from services.tiktok import download_tiktok
 from services.facebook import download_facebook
 from services.twitter import download_twitter
 from services.youtube import download_youtube
-from services.database import add_user, increment_download, get_user_and_global_stats
+from services.database import (
+    add_user, get_cached_media, get_user_and_global_stats, increment_download, save_cached_media,
+)
 from services.converter import TELEGRAM_UPLOAD_LIMIT, prepare_video
 
 router = Router()
@@ -50,6 +52,43 @@ def remove_download(path):
         Path(path).unlink(missing_ok=True)
     except OSError:
         logging.warning("Could not remove a temporary media file.", exc_info=True)
+
+
+async def resend_cached_media(message, cache_key, send_options):
+    if cache_key is None:
+        return False
+    try:
+        cached = await asyncio.to_thread(get_cached_media, *cache_key)
+    except Exception:
+        logging.warning("Khoji media cache read failed.", exc_info=True)
+        return False
+    if cached is None:
+        return False
+
+    file_id, kind, streaming = cached
+    try:
+        if kind == "photo":
+            await message.answer_photo(photo=file_id, **send_options)
+        else:
+            await message.answer_video(video=file_id, supports_streaming=streaming, **send_options)
+    except TelegramBadRequest as error:
+        description = error.message.lower()
+        if not any(reason in description for reason in (
+            "wrong file", "invalid file id", "invalid file_id", "file reference", "file_reference",
+        )):
+            raise
+        return False
+    logging.info("Khoji media sent from the Telegram file cache.")
+    return True
+
+
+async def count_delivery(message, user_id):
+    if user_id:
+        try:
+            increment_download(user_id)
+        except Exception:
+            logging.exception("Could not count a completed download.")
+        await send_stats_post(message, user_id)
 
 
 # Shaxsiy va umumiy statistikani faqat LICHKADA yuborish
@@ -101,9 +140,19 @@ async def handle_links(message: Message):
             )
             return
 
-    reply_parameters = types.ReplyParameters(
-        message_id=message.message_id, allow_sending_without_reply=True,
-    )
+    reply_parameters = types.ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True)
+    send_options = {"caption": PROMO_CAPTION, "parse_mode": "HTML", "reply_parameters": reply_parameters}
+    bot_id = getattr(message.bot, "id", None)
+    cache_key = (bot_id, message.chat.id, media_cache_key(url, platform)) if bot_id else None
+    try:
+        if await resend_cached_media(message, cache_key, send_options):
+            await count_delivery(message, user_id)
+            return
+    except TelegramAPIError:
+        logging.exception("Could not send cached Khoji media.")
+        await message.answer("❌ Faylni Telegramga yuborib bo‘lmadi.", reply_parameters=reply_parameters)
+        return
+
     progress = None
     with suppress(TelegramAPIError, TimeoutError):
         async with asyncio.timeout(1.5):
@@ -177,14 +226,14 @@ async def handle_links(message: Message):
             file = types.FSInputFile(file_path)
             upload_at = monotonic()
             if is_photo:
-                await message.answer_photo(
-                    photo=file, caption=PROMO_CAPTION, parse_mode="HTML", reply_parameters=reply_parameters,
-                )
+                sent = await message.answer_photo(photo=file, **send_options)
+                photo = sent.photo[-1] if sent and sent.photo else None
+                cache_value = (photo.file_id, "photo", False) if photo else None
             else:
-                await message.answer_video(
-                    video=file, caption=PROMO_CAPTION, parse_mode="HTML", reply_parameters=reply_parameters,
-                    supports_streaming=streaming, **dimensions,
+                sent = await message.answer_video(
+                    video=file, supports_streaming=streaming, **dimensions, **send_options,
                 )
+                cache_value = (sent.video.file_id, "video", streaming) if sent and sent.video else None
             upload_seconds = monotonic() - upload_at
     except Exception:
         logging.exception("Media download/preparation/upload failed: platform=%s", platform)
@@ -199,9 +248,9 @@ async def handle_links(message: Message):
         with suppress(TelegramAPIError, TimeoutError):
             async with asyncio.timeout(1.5):
                 await progress.delete()
-    if user_id:
+    if cache_key and cache_value:
         try:
-            increment_download(user_id)
+            await asyncio.to_thread(save_cached_media, *cache_key, *cache_value)
         except Exception:
-            logging.exception("Could not count a completed download.")
-        await send_stats_post(message, user_id)
+            logging.warning("Khoji media cache write failed.", exc_info=True)
+    await count_delivery(message, user_id)

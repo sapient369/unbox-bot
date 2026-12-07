@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.methods import EditMessageText
+from aiogram.methods import EditMessageText, SendVideo
 
 from handlers import media
 from services import converter, database, downloader, instagram
@@ -253,7 +253,8 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
             for codec, audio_codec, video_encoder, audio_encoder in (
                 ("h264", "aac", "copy", "copy"),
                 ("h264", "opus", "copy", "aac"),
-                ("hevc", "aac", "libx264", "aac"),
+                ("hevc", "aac", "libx264", "copy"),
+                ("vp9", "opus", "libx264", "aac"),
             ):
                 with self.subTest(codec=codec, audio=audio_codec):
                     stream["codec_name"] = codec
@@ -265,6 +266,69 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
                     command = run.call_args_list[1].args[0]
                     self.assertEqual(command[command.index("-c:v") + 1], video_encoder)
                     self.assertEqual(command[command.index("-c:a") + 1], audio_encoder)
+                    if video_encoder == "libx264":
+                        self.assertEqual(command[command.index("-preset") + 1], "superfast")
+
+    def test_instagram_cache_key_keeps_shortcode_case(self):
+        key = media.media_cache_key("https://www.instagram.com/reel/Ab1/?igsh=tracking", "instagram")
+        self.assertEqual(key, media.media_cache_key("https://instagram.com/reels/Ab1", "instagram"))
+        self.assertNotEqual(key, media.media_cache_key("https://instagram.com/reel/ab1/", "instagram"))
+
+    async def test_repeat_video_uses_telegram_file_id_and_replies_to_new_message(self):
+        message = SimpleNamespace(
+            text="https://www.instagram.com/reel/Ab1/", caption=None, message_id=45,
+            from_user=SimpleNamespace(id=123, username="tester"),
+            chat=SimpleNamespace(id=-123, type="supergroup"), bot=SimpleNamespace(id=456),
+            answer=AsyncMock(), answer_video=AsyncMock(),
+        )
+        with (
+            patch.object(media, "add_user"),
+            patch.object(media, "get_cached_media", return_value=("file123", "video", True)) as lookup,
+            patch.object(media, "download_instagram", AsyncMock()) as download,
+            patch.object(media, "increment_download") as increment,
+        ):
+            await media.handle_links(message)
+            await media.handle_links(message)
+        self.assertEqual(lookup.call_args.args[:2], (456, -123))
+        self.assertEqual(message.answer_video.await_count, 2)
+        sent = message.answer_video.await_args.kwargs
+        self.assertEqual(sent["video"], "file123")
+        self.assertTrue(sent["supports_streaming"])
+        self.assertEqual(sent["reply_parameters"].message_id, 45)
+        self.assertEqual(increment.call_count, 2)
+        download.assert_not_awaited()
+        message.answer.assert_not_awaited()
+
+    async def test_expired_telegram_file_id_reuploads_and_replaces_cache(self):
+        expired = TelegramBadRequest(
+            method=SendVideo(chat_id=-123, video="oldid"), message="FILE_REFERENCE_EXPIRED",
+        )
+        progress = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+        message = SimpleNamespace(
+            text="https://www.instagram.com/reel/Ab1/", caption=None, message_id=45,
+            from_user=SimpleNamespace(id=123, username="tester"),
+            chat=SimpleNamespace(id=-123, type="supergroup"), bot=SimpleNamespace(id=456),
+            answer=AsyncMock(return_value=progress),
+            answer_video=AsyncMock(side_effect=[expired, SimpleNamespace(video=SimpleNamespace(file_id="newid"))]),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "clip.mp4"
+            path.write_bytes(b"video")
+            with (
+                patch.object(media, "add_user"),
+                patch.object(media, "get_cached_media", return_value=("oldid", "video", True)),
+                patch.object(media, "save_cached_media") as save,
+                patch.object(media, "download_instagram", AsyncMock(return_value=str(path))) as download,
+                patch.object(media, "prepare_video", return_value=(str(path), {"width": 360, "height": 640}, True)),
+                patch.object(media, "increment_download") as increment,
+            ):
+                await media.handle_links(message)
+            self.assertFalse(path.exists())
+        download.assert_awaited_once()
+        self.assertEqual(message.answer_video.await_count, 2)
+        self.assertEqual(message.answer_video.await_args.kwargs["height"], 640)
+        self.assertEqual(save.call_args.args[-3:], ("newid", "video", True))
+        increment.assert_called_once_with(123)
 
     async def test_cancelled_extraction_removes_late_download(self):
         with tempfile.TemporaryDirectory() as folder:
