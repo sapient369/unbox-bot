@@ -2,6 +2,7 @@ import asyncio
 import json
 import subprocess
 from contextlib import chdir
+from struct import pack
 import tempfile
 import unittest
 from pathlib import Path
@@ -268,6 +269,34 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(command[command.index("-c:a") + 1], audio_encoder)
                     if video_encoder == "libx264":
                         self.assertEqual(command[command.index("-preset") + 1], "superfast")
+
+    def test_mp4_header_provides_portrait_dimensions_without_ffprobe(self):
+        def box(kind, payload):
+            return pack(">I4s", len(payload) + 8, kind) + payload
+
+        def media(handler, sample):
+            table = box(b"stbl", box(b"stsd", b"\0" * 4 + pack(">I", 1) + sample))
+            return box(b"mdia", box(b"hdlr", b"\0" * 8 + handler) + box(b"minf", table))
+
+        track_data = (65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824, 720 << 16, 1280 << 16)
+        track = box(b"tkhd", b"\0" * 40 + pack(">9i2I", *track_data))
+        picture = box(
+            b"avc1", b"\0" * 24 + pack(">2H", 720, 1280) + b"\0" * 50
+            + box(b"avcC", bytes([1, 77, 0, 31])),
+        )
+        esds = box(b"esds", b"\0" * 4 + bytes([3, 6, 0, 2, 0, 4, 1, 64]))
+        audio = box(b"mp4a", b"\0" * 28 + esds)
+        original = (
+            box(b"ftyp", b"isom") + box(b"moov",
+                box(b"trak", track + media(b"vide", picture)) + box(b"trak", media(b"soun", audio)))
+            + box(b"mdat", b"media")
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "video.mp4"
+            source.write_bytes(original)
+            with patch.object(converter, "_probe", side_effect=AssertionError("ffprobe should be skipped")):
+                prepared = converter.prepare_video(str(source))
+            self.assertEqual(prepared, (str(source), {"width": 720, "height": 1280}, True))
 
     def test_timed_out_probe_recovers_original_display_dimensions_from_headers(self):
         header = SimpleNamespace(stdout=json.dumps({"streams": [{

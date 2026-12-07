@@ -5,6 +5,8 @@ import subprocess
 from fractions import Fraction
 from time import monotonic
 
+from services.mp4 import boxes, preview_header
+
 
 TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024
 PROBE_TIMEOUT = 3
@@ -68,18 +70,11 @@ def _display_geometry(stream):
 def _has_fast_start(path, file_size):
     # Telegram can stream the original MP4 when its index precedes the media data.
     with open(path, "rb") as video:
-        while (offset := video.tell()) + 8 <= file_size:
-            header = video.read(8)
-            atom, size = header[4:], int.from_bytes(header[:4], "big")
-            if size == 1:
-                size = int.from_bytes(video.read(8), "big")
-            if size < video.tell() - offset or offset + size > file_size:
-                return False
+        for atom, _ in boxes(video, 0, file_size):
             if atom == b"moov":
                 return True
             if atom == b"mdat":
                 return False
-            video.seek(offset + size)
     return False
 
 
@@ -159,16 +154,24 @@ def prepare_video(path: str) -> tuple[str, dict[str, int], bool]:
     if not path or not os.path.exists(path):
         return path, {}, False
 
+    size = os.path.getsize(path)
+    mp4_dimensions = {}
+    if path.lower().endswith(".mp4"):
+        mp4_dimensions, streamable = preview_header(path, size)
+        if streamable and size <= TELEGRAM_UPLOAD_LIMIT:
+            return path, mp4_dimensions, True
+
     container, video, audio = _probe(path)
     dimensions, needs_normalization = _display_geometry(video)
     if not dimensions:
+        if mp4_dimensions:
+            return path, mp4_dimensions, False
         # A slow stream probe can still leave usable rotation and size in the file headers.
         _, video, audio = _probe(path, headers_only=True)
         dimensions, needs_normalization = _display_geometry(video)
         if not needs_normalization:
             return path, dimensions, False
 
-    size = os.path.getsize(path)
     compatible_video = (
         not needs_normalization
         and size <= TELEGRAM_UPLOAD_LIMIT
