@@ -42,11 +42,15 @@ no bot token or FFmpeg executable was available.
 
 ## Replit deployment
 
-Import this repository's `codex/replit-production` branch into its own Replit
-project. Publish it as a Reserved VM background worker. Use the build and run
-commands from `.replit`. Set `BOT_TOKEN`, `DURABLE_DATABASE_URL`, and
-`DURABLE_DATABASE_TOKEN` in Publishing Secrets. Set `YOINKU_API_KEY` if the
-YouTube fallback is enabled.
+The shared deployment uses one Reserved VM and pulls a pinned Khoji commit from
+this repo. Its build and start commands are in the
+[GetRestrictedMessages Replit branch](https://github.com/sapient369/GetRestrictedMessages/tree/codex/replit-production#replit-deployment).
+
+For a standalone deployment, import this repo's `codex/replit-production` branch
+as a Reserved VM background worker using `.replit`. Set `BOT_TOKEN`,
+`DURABLE_DATABASE_URL`, and `DURABLE_DATABASE_TOKEN` in Publishing Secrets. Set
+`YOINKU_API_KEY` if the YouTube fallback is enabled. The shared deployment uses
+the same secrets with the `KHOJI_` prefix.
 
 > [!IMPORTANT]
 > **Keep the database in Cloudflare when moving Replit accounts.** Khoji's live
