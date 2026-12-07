@@ -25,6 +25,7 @@ def _durable_database(operation, **payload):
         headers={
             "Authorization": f"Bearer {DURABLE_DATABASE_TOKEN}",
             "Content-Type": "application/json",
+            "User-Agent": "Khoji-Database/1.0",
         },
         method="POST",
     )

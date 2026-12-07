@@ -27,6 +27,7 @@ def main():
         GATEWAY, data=data, headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
+            "User-Agent": "Khoji-Database/1.0",
         }, method="POST",
     )
     with urlopen(request, timeout=20) as response:
