@@ -66,6 +66,9 @@ async def resend_cached_media(message, cache_key, send_options):
         return False
 
     file_id, kind, streaming = cached
+    if kind == "video" and not streaming:
+        # Older fallback uploads could have a stretched Telegram preview.
+        return False
     try:
         if kind == "photo":
             await message.answer_photo(photo=file_id, **send_options)
@@ -186,6 +189,7 @@ async def handle_links(message: Message):
             is_photo = file_path.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
             preparation_status = ""
             preparation_seconds = 0
+            dimensions = {}
             if not is_photo:
                 failure = "❌ Videoni yuborish uchun tayyorlab bo‘lmadi."
                 source_path = file_path
@@ -212,19 +216,23 @@ async def handle_links(message: Message):
                     )
                     return
 
-                if file_path == source_path:
+                if not dimensions:
+                    preparation_status = f"📎 Asl fayl yuboriladi ({preparation_seconds:.1f} soniya)\n"
+                elif file_path == source_path:
                     preparation_status = f"🎬 Asl video yuboriladi ({preparation_seconds:.1f} soniya)\n"
                 else:
                     preparation_status = f"⚙️ Video tayyorlandi ({preparation_seconds:.1f} soniya)\n"
 
+            is_document = not is_photo and not dimensions
+            upload_kind = "photo" if is_photo else "video"
+            if is_document:
+                upload_kind = "document"
             upload_status = f"{download_status}\n{preparation_status}"
             await update_progress(progress, f"{upload_status}📤 Telegramga yuborilmoqda…")
             if progress is None and message.chat.type != "private":
                 with suppress(TelegramAPIError, TimeoutError):
                     async with asyncio.timeout(1.5):
-                        await message.bot.send_chat_action(
-                            chat_id=message.chat.id, action="upload_photo" if is_photo else "upload_video",
-                        )
+                        await message.bot.send_chat_action(chat_id=message.chat.id, action=f"upload_{upload_kind}")
 
             failure = "❌ Fayl yuklab olindi, ammo Telegramga yuborib bo‘lmadi."
             file = types.FSInputFile(file_path)
@@ -233,11 +241,14 @@ async def handle_links(message: Message):
                 sent = await message.answer_photo(photo=file, **send_options)
                 photo = sent.photo[-1] if sent and sent.photo else None
                 cache_value = (photo.file_id, "photo", False) if photo else None
+            elif is_document:
+                await message.answer_document(document=file, disable_content_type_detection=True, **send_options)
+                cache_value = None
             else:
                 sent = await message.answer_video(
                     video=file, supports_streaming=streaming, **dimensions, **send_options,
                 )
-                cache_value = (sent.video.file_id, "video", streaming) if dimensions and sent and sent.video else None
+                cache_value = (sent.video.file_id, "video", streaming) if streaming and sent and sent.video else None
             upload_seconds = monotonic() - upload_at
     except Exception:
         logging.exception("Media download/preparation/upload failed: platform=%s", platform)
@@ -245,8 +256,9 @@ async def handle_links(message: Message):
         return
 
     logging.info(
-        "Khoji media sent: %s (setup %.2fs, download %.2fs, prepare %.2fs, upload %.2fs)",
+        "Khoji media sent: %s (setup %.2fs, download %.2fs, prepare %.2fs, upload %.2fs), %s %s",
         platform, started_at - received_at, download_seconds, preparation_seconds, upload_seconds,
+        upload_kind, dimensions or "",
     )
     if progress:
         with suppress(TelegramAPIError, TimeoutError):

@@ -62,7 +62,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(media, 'add_user'), \
                  patch.object(media, 'check_subscription', AsyncMock(return_value=True)), \
                  patch.object(media, 'download_instagram', AsyncMock(return_value=str(path))), \
-                 patch.object(media, 'prepare_video', return_value=(str(path), {}, True)), \
+                 patch.object(media, 'prepare_video', return_value=(str(path), {"width": 360, "height": 640}, True)), \
                  patch.object(media, 'increment_download') as increment:
                 await media.handle_links(message)
                 increment.assert_not_called()
@@ -193,7 +193,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
             message.answer_video = AsyncMock(side_effect=upload)
             with (
                 patch.object(media, "download_instagram", side_effect=download),
-                patch.object(media, "prepare_video", return_value=(str(path), {}, True)),
+                patch.object(media, "prepare_video", return_value=(str(path), {"width": 360, "height": 640}, True)),
             ):
                 await media.handle_links(message)
 
@@ -212,8 +212,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
     def test_streamable_mp4_keeps_source_bytes_and_uses_display_dimensions(self):
         stream = {
             "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "level": 31,
-            "width": 720, "height": 576, "sample_aspect_ratio": "16:15",
-            "side_data_list": [{"rotation": -90}],
+            "width": 360, "height": 640, "sample_aspect_ratio": "1:1",
         }
         result = SimpleNamespace(stdout=json.dumps({
             "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "tags": {"major_brand": "isom"}},
@@ -226,7 +225,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
             source.write_bytes(original)
             with patch.object(converter.subprocess, "run", return_value=result) as run:
                 prepared = converter.prepare_video(str(source))
-            self.assertEqual(prepared, (str(source), {"width": 576, "height": 768}, True))
+            self.assertEqual(prepared, (str(source), {"width": 360, "height": 640}, True))
             self.assertEqual(list(Path(folder).iterdir()), [source])
             self.assertEqual(source.read_bytes(), original)
             self.assertEqual(run.call_count, 1)
@@ -272,8 +271,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_timed_out_probe_recovers_original_display_dimensions_from_headers(self):
         header = SimpleNamespace(stdout=json.dumps({"streams": [{
-            "codec_type": "video", "width": 720, "height": 576,
-            "sample_aspect_ratio": "16:15", "side_data_list": [{"rotation": -90}],
+            "codec_type": "video", "width": 720, "height": 1280,
         }]}))
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "video.mp4"
@@ -282,10 +280,38 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
                 subprocess.TimeoutExpired("ffprobe", 3), header,
             ]) as run:
                 result = converter.prepare_video(str(source))
-            self.assertEqual(result, (str(source), {"width": 576, "height": 768}, False))
+            self.assertEqual(result, (str(source), {"width": 720, "height": 1280}, False))
             self.assertEqual(source.read_bytes(), b"original")
             self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [3, 2])
             self.assertIn("-nofind_stream_info", run.call_args.args[0])
+
+    def test_rotated_anamorphic_original_requires_a_square_pixel_preview(self):
+        original = {
+            "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "level": 31,
+            "width": 720, "height": 576, "sample_aspect_ratio": "16:15",
+            "side_data_list": [{"rotation": -90}],
+        }
+        corrected = {"width": 576, "height": 768, "sample_aspect_ratio": "1:1"}
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "original.mp4"
+            target = Path(folder) / "prepared.mp4"
+            source.write_bytes(bytes.fromhex("00000008") + b"moov")
+            target.write_bytes(b"normalized")
+            mp4 = {"format_name": "mp4"}
+            with (
+                patch.object(converter, "_probe", side_effect=[
+                    (mp4, original, ["aac"]), (mp4, corrected, ["aac"]),
+                ]),
+                patch.object(converter, "_convert_video", return_value=str(target)) as convert,
+            ):
+                result = converter.prepare_video(str(source))
+            convert.assert_called_once_with(str(source), copy_video=False, copy_audio=True)
+            self.assertEqual(result, (str(target), {"width": 576, "height": 768}, True))
+            with (
+                patch.object(converter, "_probe", return_value=(mp4, original, ["aac"])),
+                patch.object(converter, "_convert_video", return_value=str(source)),
+            ):
+                self.assertEqual(converter.prepare_video(str(source)), (str(source), {}, False))
 
     def test_transcode_timeout_sends_original_with_dimensions_and_removes_partial(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -367,6 +393,35 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message.answer_video.await_args.kwargs["height"], 640)
         self.assertEqual(save.call_args.args[-3:], ("newid", "video", True))
         increment.assert_called_once_with(123)
+
+    async def test_unsafe_preview_sends_original_file_and_bypasses_legacy_cache(self):
+        message = SimpleNamespace(
+            text="https://www.instagram.com/reel/Ab1/", caption=None, message_id=45,
+            from_user=SimpleNamespace(id=123, username="tester"),
+            chat=SimpleNamespace(id=-123, type="supergroup"), bot=SimpleNamespace(id=456),
+            answer=AsyncMock(return_value=SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())),
+            answer_document=AsyncMock(), answer_video=AsyncMock(),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "clip.mp4"
+            source.write_bytes(b"original")
+            with (
+                patch.object(media, "add_user"),
+                patch.object(media, "get_cached_media", return_value=("legacy", "video", False)),
+                patch.object(media, "save_cached_media") as save,
+                patch.object(media, "download_instagram", AsyncMock(return_value=str(source))),
+                patch.object(media, "prepare_video", return_value=(str(source), {}, False)),
+                patch.object(media, "increment_download") as count,
+            ):
+                await media.handle_links(message)
+            self.assertFalse(source.exists())
+        message.answer_video.assert_not_awaited()
+        sent = message.answer_document.await_args.kwargs
+        self.assertEqual(sent["document"].path, str(source))
+        self.assertEqual(sent["reply_parameters"].message_id, 45)
+        self.assertTrue(sent["disable_content_type_detection"])
+        count.assert_called_once_with(123)
+        save.assert_not_called()
 
     async def test_cancelled_extraction_removes_late_download(self):
         with tempfile.TemporaryDirectory() as folder:

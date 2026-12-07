@@ -42,25 +42,26 @@ def _probe(path, *, headers_only=False):
         return {}, {}, []
 
 
-def _display_dimensions(stream):
+def _display_geometry(stream):
     if not stream:
-        return {}
+        return {}, False
     try:
         width, height = int(stream["width"]), int(stream["height"])
         aspect = stream.get("sample_aspect_ratio") or "1:1"
-        if aspect not in ("N/A", "0:1"):
-            width = round(width * Fraction(aspect.replace(":", "/")))
+        sar = Fraction(1) if aspect in ("N/A", "0:1") else Fraction(aspect.replace(":", "/"))
         rotation = next(
             (item["rotation"] for item in stream.get("side_data_list", []) if "rotation" in item),
             stream.get("tags", {}).get("rotate", 0),
         )
-        if abs(int(rotation or 0)) % 180 == 90:
+        rotation = int(rotation or 0) % 360
+        width = round(width * sar)
+        if rotation in (90, 270):
             width, height = height, width
         if width > 0 and height > 0:
-            return {"width": width, "height": height}
+            return {"width": width, "height": height}, sar != 1 or rotation != 0
     except (ValueError, KeyError, TypeError, ZeroDivisionError):
         logging.warning("Could not determine Telegram video dimensions.")
-    return {}
+    return {}, False
 
 
 def _has_fast_start(path, file_size):
@@ -85,7 +86,11 @@ def _convert_video(path, copy_video, copy_audio):
     output_path = os.path.splitext(path)[0] + "_ios.mp4"
     audio_options = ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "128k"]
     encoding = [
-        "-vf", "scale='trunc(min(720,iw)/2)*2':-2",
+        # FFmpeg autorotates during encoding. Convert the resulting display shape to square pixels.
+        "-vf", (
+            "scale=w='max(2,trunc(min(720,min(iw,1280*dar))/2)*2)'"
+            ":h='max(2,trunc(ow/dar/2)*2)',setsar=1"
+        ),
         "-c:v", "libx264", "-profile:v", "main", "-level", "3.1",
         "-crf", "24", "-pix_fmt", "yuv420p", "-threads", "1",
     ]
@@ -125,20 +130,23 @@ def _convert_video(path, copy_video, copy_audio):
 
 
 def prepare_video(path: str) -> tuple[str, dict[str, int], bool]:
-    """Choose a file to upload, its display dimensions, and whether it supports streaming."""
+    """Choose the upload file and its streaming settings. Empty dimensions request a document."""
     if not path or not os.path.exists(path):
         return path, {}, False
 
     container, video, audio = _probe(path)
-    dimensions = _display_dimensions(video)
+    dimensions, needs_normalization = _display_geometry(video)
     if not dimensions:
         # A slow stream probe can still leave usable rotation and size in the file headers.
-        _, header_video, _ = _probe(path, headers_only=True)
-        return path, _display_dimensions(header_video), False
+        _, video, audio = _probe(path, headers_only=True)
+        dimensions, needs_normalization = _display_geometry(video)
+        if not needs_normalization:
+            return path, dimensions, False
 
     size = os.path.getsize(path)
     compatible_video = (
-        size <= TELEGRAM_UPLOAD_LIMIT
+        not needs_normalization
+        and size <= TELEGRAM_UPLOAD_LIMIT
         and video.get("codec_name") == "h264"
         and video.get("pix_fmt") == "yuv420p"
         and 0 < (video.get("level") or 0) <= 42
@@ -154,15 +162,15 @@ def prepare_video(path: str) -> tuple[str, dict[str, int], bool]:
         return path, dimensions, True
 
     output = _convert_video(path, copy_video=compatible_video, copy_audio=not audio or audio[0] == "aac")
-    if output == path:
-        return path, dimensions, False
-    if compatible_video:
-        return output, dimensions, True
+    if output != path:
+        if compatible_video:
+            return output, dimensions, True
 
-    _, converted_video, _ = _probe(output, headers_only=True)
-    converted_dimensions = _display_dimensions(converted_video)
-    if converted_dimensions:
-        return output, converted_dimensions, True
+        _, converted_video, _ = _probe(output, headers_only=True)
+        converted_dimensions, still_needs_normalization = _display_geometry(converted_video)
+        if converted_dimensions and not still_needs_normalization:
+            return output, converted_dimensions, True
+        os.remove(output)
 
-    os.remove(output)
-    return path, dimensions, False
+    # Telegram previews can ignore rotation or sample aspect metadata on the original.
+    return path, {} if needs_normalization else dimensions, False
