@@ -43,19 +43,21 @@ async def _request(session, endpoint, params, key):
                 raise RuntimeError('Yoinku request failed')
             return data
 
-def _format(info, max_height=720):
+def _format(info, max_height=720, *, preferred_height=None):
     formats = [f for f in info.get('data', {}).get('formats', [])
                if f.get('container') == 'mp4' and f.get('hasVideo')
                and f.get('hasAudio') and 0 < (f.get('height') or 0) <= max_height]
     if not formats:
         raise RuntimeError('No MP4 format with audio available')
+    if preferred_height is not None:
+        formats = [f for f in formats if f['height'] <= preferred_height] or formats
     return max(formats, key=lambda f: f['height'])['id']
 
-async def _yoinku(url, key, *, prefix='youtube', max_height=720):
+async def _yoinku(url, key, *, prefix='youtube', max_height=720, preferred_height=None):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180)) as session:
         info = await _request(session, '/info', {'url': url}, key)
-        result = await _request(session, '/download',
-                                {'url': url, 'format': _format(info, max_height)}, key)
+        format_id = _format(info, max_height, preferred_height=preferred_height)
+        result = await _request(session, '/download', {'url': url, 'format': format_id}, key)
         media_url = result.get('url', '')
         parsed = urlsplit(media_url)
         if parsed.scheme != 'https' or not parsed.hostname or parsed.username:

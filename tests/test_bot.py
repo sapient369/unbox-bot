@@ -403,6 +403,24 @@ class InstagramTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.get.call_args_list[1].kwargs["params"], {"shortcode": "Test-1"})
         self.assertEqual(session.get.call_args_list[2].args[0], video)
 
+    async def test_direct_timeout_uses_yoinku_for_the_canonical_reel(self):
+        canonical = "https://www.instagram.com/reel/Test-1/"
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            path = Path("video.mp4")
+            path.write_bytes(b"\x00\x00\x00\x18ftypisom")
+            with (
+                patch.dict("os.environ", {"YOINKU_API_KEY": "configured"}),
+                patch.object(instagram, "RAPIDAPI_KEY", None),
+                patch.object(instagram, "RAPIDAPI_FALLBACK_KEY", None),
+                patch.object(instagram, "_download_reel_with_deadline", AsyncMock(side_effect=TimeoutError)) as direct,
+                patch.object(instagram, "_yoinku", AsyncMock(return_value=str(path))) as yoinku,
+            ):
+                self.assertEqual(await instagram.download_instagram(canonical + "?igsh=tracking"), str(path))
+            direct.assert_awaited_once_with(canonical)
+            yoinku.assert_awaited_once_with(
+                canonical, "configured", prefix="instagram", max_height=1920, preferred_height=1280,
+            )
+
     async def test_host_provider_failures_fall_back_to_clean_reel_link(self):
         canonical = "https://www.instagram.com/reel/Test-1/"
         with (

@@ -173,7 +173,11 @@ async def handle_links(message: Message):
             elif platform == "twitter":
                 file_path = await download_twitter(url)
             else:
-                file_path = await download_instagram(url)
+                try:
+                    file_path = await download_instagram(url)
+                except TimeoutError:
+                    failure = "⏱️ Instagram videosini yuklab olish vaqti tugadi. Birozdan keyin qayta urinib ko‘ring."
+                    raise
             downloaded_at = monotonic()
             cleanup.callback(remove_download, file_path)
 

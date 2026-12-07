@@ -21,6 +21,8 @@ log = logging.getLogger(__name__)
 REEL_PATH = re.compile(r"/reels?/([A-Za-z0-9_-]+)/?", re.IGNORECASE)
 IMAGE_SUFFIXES = {".jpeg", ".jpg", ".png", ".webp"}
 VIDEO_SUFFIXES = {".mp4", ".m4v", ".webm", ".mov"}
+DIRECT_REEL_TIMEOUT = 30
+YOINKU_REEL_TIMEOUT = 105
 
 
 def _media_candidates(data, kind=None):
@@ -161,7 +163,7 @@ async def _download_reel_with_deadline(url):
             start_new_session=os.name == "posix",
         )
         try:
-            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=20)
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=DIRECT_REEL_TIMEOUT)
         except (TimeoutError, asyncio.CancelledError):
             if process.returncode is None:
                 try:
@@ -202,12 +204,19 @@ async def download_instagram(url: str) -> str:
             return await _download_reel_with_deadline(url)
         except (OSError, TimeoutError, ValueError) as exc:
             log.warning("Direct Instagram Reel download failed (%s); trying Yoinku", type(exc).__name__)
-        async with asyncio.timeout(45):
-            path = Path(await _yoinku(url, key, prefix="instagram", max_height=1920))
-        if _media_suffix(path) in VIDEO_SUFFIXES:
-            return str(path)
-        path.unlink(missing_ok=True)
-        raise ValueError("Yoinku did not return a video")
+        # Yoinku prepares the media synchronously before returning its download URL.
+        async with asyncio.timeout(YOINKU_REEL_TIMEOUT):
+            path = Path(await _yoinku(
+                url, key, prefix="instagram", max_height=1920, preferred_height=1280,
+            ))
+        try:
+            if _media_suffix(path) not in VIDEO_SUFFIXES:
+                raise ValueError("Yoinku did not return a video")
+        except (OSError, ValueError):
+            path.unlink(missing_ok=True)
+            raise
+        log.info("Instagram Reel downloaded through Yoinku")
+        return str(path)
 
     path = await download_media(url)
     if match and not path.lower().endswith(tuple(VIDEO_SUFFIXES)):

@@ -24,6 +24,14 @@ class CascadeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             youtube._format({'data': {'formats': [{'container': 'mp4', 'height': 720, 'hasVideo': True, 'hasAudio': False}]}})
 
+    def test_reel_prefers_lighter_mp4_and_keeps_larger_fallback(self):
+        codecs = {"container": "mp4", "hasVideo": True, "hasAudio": True}
+        large = dict(codecs, id="large", height=1920)
+        medium = dict(codecs, id="medium", height=1280)
+        options = {"max_height": 1920, "preferred_height": 1280}
+        self.assertEqual(youtube._format({"data": {"formats": [large, medium]}}, **options), "medium")
+        self.assertEqual(youtube._format({"data": {"formats": [large]}}, **options), "large")
+
     def test_oversized_720p_format_falls_back_to_a_smaller_video(self):
         codecs = {'ext': 'mp4', 'vcodec': 'avc1', 'acodec': 'mp4a'}
         formats = [
