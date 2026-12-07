@@ -5,7 +5,7 @@ import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from config import BOT_TOKEN, PORT
-from services.database import init_db
+from services.database import DURABLE_DATABASE_TOKEN, DURABLE_DATABASE_URL, get_stats, init_db, init_media_cache
 from handlers import start, media, admin
 
 logging.basicConfig(level=logging.INFO)
@@ -52,9 +52,18 @@ async def keep_awake_task():
             await asyncio.sleep(600) # Har 10 daqiqada o'zini o'zi chaqirish
 
 async def main():
-    init_db()  # Bazani ishga tushirish
-    await start_web_server()
-    asyncio.create_task(keep_awake_task()) # Avto-pingni orqa fonda ishga tushirish
+    background = os.getenv("KHOJI_BACKGROUND_WORKER") == "1"
+    if background and (not DURABLE_DATABASE_URL or not DURABLE_DATABASE_TOKEN):
+        raise RuntimeError("Configure the Cloudflare database URL and token in publishing secrets.")
+    init_db()
+    init_media_cache()
+    if background:
+        stats = get_stats()
+        logging.info("Khoji Cloudflare stats at startup: %s users, %s downloads",
+                     stats["total_users"], stats["total_downloads"])
+    else:
+        await start_web_server()
+        asyncio.create_task(keep_awake_task())
     print("Bot muvaffaqiyatli ishga tushirildi!")
     await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot)

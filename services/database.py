@@ -100,6 +100,9 @@ def init_media_cache():
 
 
 def get_cached_media(bot_id, chat_id, link_hash):
+    if DURABLE_DATABASE_URL:
+        result = _durable_database("cache-get", bot_id=bot_id, chat_id=chat_id, link_hash=link_hash)
+        return result.get("media")
     if not POSTGRES_URL:
         return None
     with get_connection() as conn:
@@ -110,6 +113,11 @@ def get_cached_media(bot_id, chat_id, link_hash):
 
 
 def save_cached_media(bot_id, chat_id, link_hash, file_id, kind, streaming):
+    if DURABLE_DATABASE_URL:
+        _durable_database("cache-put", bot_id=bot_id, chat_id=chat_id, link_hash=link_hash,
+                          file_id=file_id, kind=kind, streaming=streaming,
+                          expires_at=int(time()) + MEDIA_CACHE_TTL)
+        return
     if not POSTGRES_URL:
         return
     now = int(time())

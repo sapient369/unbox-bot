@@ -1,0 +1,8 @@
+[nix]
+channel = "stable-25_05"
+
+[deployment]
+deploymentTarget = "gce"
+build = ["bash", "-euc", "uv venv --allow-existing --python python3.13 .venv; uv pip install --python .venv/bin/python -r requirements.txt"]
+run = ["env", "KHOJI_BACKGROUND_WORKER=1", ".venv/bin/python", "-u", "bot.py"]
+ignorePorts = true

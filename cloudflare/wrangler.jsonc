@@ -1,0 +1,13 @@
+{
+  "name": "khoji-database-gateway",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-29",
+  "workers_dev": true,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [{ "name": "KHOJI_DATABASE", "class_name": "KhojiDatabase" }]
+  },
+  "exports": {
+    "KhojiDatabase": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

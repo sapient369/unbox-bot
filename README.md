@@ -38,3 +38,28 @@ This does not reproduce the hosting failure. Hosting logs are needed to distingu
 IP restrictions, dependency versions, subscription checks and Telegram upload errors.
 Telegram delivery and FFmpeg conversion were not tested end-to-end locally because
 no bot token or FFmpeg executable was available.
+
+
+## Replit deployment
+
+Import this repository's `codex/replit-production` branch into its own Replit
+project. Publish it as a Reserved VM background worker. Use the build and run
+commands from `.replit`. Set `BOT_TOKEN`, `DURABLE_DATABASE_URL`, and
+`DURABLE_DATABASE_TOKEN` in Publishing Secrets. Set `YOINKU_API_KEY` if the
+YouTube fallback is enabled.
+
+> [!IMPORTANT]
+> **Keep the database in Cloudflare when moving Replit accounts.** Khoji's live
+> stats and Telegram file cache belong to the Cloudflare Durable Object. In the
+> next Replit account, import this same branch and set the same Cloudflare
+> gateway URL and its bearer token as publishing secrets. Stop the previous
+> Telegram poller before starting the new one. Compare the startup stats with
+> the previous deployment after the new worker connects. Store credentials in
+> publishing secrets and keep them out of GitHub.
+
+The Cloudflare Worker configuration is in `cloudflare/wrangler.jsonc`. To move
+from PostgreSQL, run `cloudflare/import_postgres.py` against the old database
+with a temporary import credential. Compare user, download, and cache counts
+before switching hosts. Remove the migration credential after the final
+snapshot. A Replit-to-Replit move uses the same Cloudflare database and skips
+the PostgreSQL import.
