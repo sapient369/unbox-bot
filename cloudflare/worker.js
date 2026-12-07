@@ -5,6 +5,10 @@ const operations = new Set([
   "/cache-get", "/cache-put", "/import-postgres",
 ]);
 const encoder = new TextEncoder();
+const SECONDS_PER_DAY = 24 * 60 * 60;
+const CACHE_TTL = 90 * SECONDS_PER_DAY;
+const LEGACY_CACHE_TTL = 7 * SECONDS_PER_DAY;
+const CACHE_TTL_EXTENSION = CACHE_TTL - LEGACY_CACHE_TTL;
 const validId = value => Number.isSafeInteger(value) && value !== 0;
 const validDate = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
 const now = () => Math.floor(Date.now() / 1000);
@@ -48,6 +52,34 @@ export class KhojiDatabase extends DurableObject {
       PRIMARY KEY (bot_id, chat_id, link_hash)
     )`);
     this.sql.exec("CREATE INDEX IF NOT EXISTS media_cache_expiry ON media_cache (expires_at)");
+
+    // Migrate existing entries once, keeping their original cache dates.
+    const storage = ctx.storage;
+    storage.transactionSync(() => {
+      if (storage.kv.get("media-cache-retention-90")) return;
+      this.sql.exec("DELETE FROM media_cache WHERE expires_at <= ?", now());
+      this.sql.exec("UPDATE media_cache SET expires_at = expires_at + ?", CACHE_TTL_EXTENSION);
+      storage.kv.put("media-cache-retention-90", true);
+    });
+    ctx.blockConcurrencyWhile(async () => {
+      if (await storage.getAlarm() === null) await this.scheduleCacheCleanup();
+    });
+  }
+
+  async scheduleCacheCleanup() {
+    const storage = this.ctx.storage;
+    const scheduled = await storage.getAlarm();
+    const { expires_at: expiry } = this.sql.exec("SELECT MIN(expires_at) AS expires_at FROM media_cache").one();
+    if (expiry === null) {
+      if (scheduled !== null) await storage.deleteAlarm();
+      return;
+    }
+    if (scheduled !== expiry * 1000) await storage.setAlarm(expiry * 1000);
+  }
+
+  async alarm() {
+    this.sql.exec("DELETE FROM media_cache WHERE expires_at <= ?", now());
+    await this.scheduleCacheCleanup();
   }
 
   stats() {
@@ -63,7 +95,7 @@ export class KhojiDatabase extends DurableObject {
       botId, chatId, hash, fileId, kind, Number(streaming), expiresAt);
   }
 
-  importRows({ users, media }) {
+  async importRows({ users, media }) {
     if (!Array.isArray(users) || !Array.isArray(media) || users.length === 0 ||
         users.some(row => !Array.isArray(row) || row.length !== 4 || !validId(row[0]) ||
           (row[1] !== null && typeof row[1] !== "string") ||
@@ -85,18 +117,19 @@ export class KhojiDatabase extends DurableObject {
       }
       this.sql.exec("DELETE FROM media_cache WHERE expires_at <= ?", currentTime);
       for (const row of media) {
-        if (row[6] > currentTime) this.saveCache(row);
+        if (row[6] > currentTime) this.saveCache([...row.slice(0, 6), row[6] + CACHE_TTL_EXTENSION]);
       }
       return this.sql.exec("SELECT COUNT(*) AS total FROM media_cache").one().total;
     });
+    await this.scheduleCacheCleanup();
     return { status: 200, result: { ...this.stats(), cache_rows: cacheCount } };
   }
 
-  khojiDatabase(operation, args) {
+  async khojiDatabase(operation, args) {
     const stage = this.sql.exec("SELECT stage FROM khoji_storage_state WHERE singleton = 1").toArray()[0]?.stage;
     if (stage !== "ready") return { status: 503 };
 
-    const { user_id, username, today, bot_id, chat_id, link_hash, file_id, kind, streaming, expires_at } = args;
+    const { user_id, username, today, bot_id, chat_id, link_hash, file_id, kind, streaming } = args;
     switch (operation) {
       case "/ready": return { status: 200 };
       case "/add-user":
@@ -126,10 +159,10 @@ export class KhojiDatabase extends DurableObject {
         return { status: 200, result: { media: item ? [item.file_id, item.kind, Boolean(item.streaming)] : null } };
       }
       case "/cache-put": {
-        const row = [bot_id, chat_id, link_hash, file_id, kind, streaming, expires_at];
-        if (!validCacheRow(row) || expires_at <= now()) return { status: 400 };
-        this.sql.exec("DELETE FROM media_cache WHERE expires_at <= ?", now());
+        const row = [bot_id, chat_id, link_hash, file_id, kind, streaming, now() + CACHE_TTL];
+        if (!validCacheRow(row)) return { status: 400 };
         this.saveCache(row);
+        await this.scheduleCacheCleanup();
         return { status: 200 };
       }
       case "/import-postgres": return this.importRows(args);

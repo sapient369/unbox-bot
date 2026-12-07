@@ -54,8 +54,10 @@ the same secrets with the `KHOJI_` prefix.
 
 > [!IMPORTANT]
 > **Keep the database in Cloudflare when moving Replit accounts.** Khoji's live
-> stats and Telegram file cache belong to the Cloudflare Durable Object. In the
-> next Replit account, import this same branch and set the same Cloudflare
+> stats and Telegram file cache belong to the Cloudflare Durable Object.
+> Cached Telegram file IDs expire 90 days after they are saved. Cloudflare
+> deletes expired entries automatically, including between bot deployments.
+> In the next Replit account, import this branch and set the same Cloudflare
 > gateway URL and its bearer token as publishing secrets. Stop the previous
 > Telegram poller before starting the new one. Compare the startup stats with
 > the previous deployment after the new worker connects. Store credentials in
