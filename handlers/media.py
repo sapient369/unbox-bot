@@ -18,7 +18,7 @@ from services.youtube import download_youtube
 from services.database import (
     add_user, get_cached_media, get_user_and_global_stats, increment_download, save_cached_media,
 )
-from services.converter import TELEGRAM_UPLOAD_LIMIT, prepare_video
+from services.converter import TELEGRAM_UPLOAD_LIMIT, prepare_video, video_cover
 
 router = Router()
 
@@ -190,6 +190,7 @@ async def handle_links(message: Message):
             preparation_status = ""
             preparation_seconds = 0
             dimensions = {}
+            cover = None
             if not is_photo:
                 failure = "❌ Videoni yuborish uchun tayyorlab bo‘lmadi."
                 source_path = file_path
@@ -209,13 +210,16 @@ async def handle_links(message: Message):
                     if file_path != source_path:
                         cleanup.callback(remove_download, file_path)
 
-                preparation_seconds = prepared_at - downloaded_at
                 if os.path.getsize(file_path) > TELEGRAM_UPLOAD_LIMIT:
                     await report_download_error(
                         message, progress, "❌ Fayl hajmi Telegram cheklovidan (50 MB) oshib ketdi."
                     )
                     return
 
+                if dimensions:
+                    cover = await asyncio.to_thread(video_cover, file_path, **dimensions)
+                    prepared_at = monotonic()
+                preparation_seconds = prepared_at - downloaded_at
                 if not dimensions:
                     preparation_status = f"📎 Asl fayl yuboriladi ({preparation_seconds:.1f} soniya)\n"
                 elif file_path == source_path:
@@ -246,9 +250,22 @@ async def handle_links(message: Message):
                 cache_value = None
             else:
                 sent = await message.answer_video(
-                    video=file, supports_streaming=streaming, **dimensions, **send_options,
+                    video=file, supports_streaming=streaming,
+                    cover=types.BufferedInputFile(cover, filename="preview.jpg") if cover else None,
+                    **dimensions, **send_options,
                 )
-                cache_value = (sent.video.file_id, "video", streaming) if streaming and sent and sent.video else None
+                video = sent.video if sent else None
+                sent_width = getattr(video, "width", dimensions["width"])
+                sent_height = getattr(video, "height", dimensions["height"])
+                expected = dimensions["width"] * sent_height
+                actual = dimensions["height"] * sent_width
+                if not sent_width or not sent_height or abs(actual - expected) > expected / 100:
+                    logging.warning(
+                        "Telegram reported %sx%s for a video sent as %sx%s.",
+                        sent_width, sent_height, dimensions["width"], dimensions["height"],
+                    )
+                    video = None
+                cache_value = (video.file_id, "video", streaming) if streaming and video else None
             upload_seconds = monotonic() - upload_at
     except Exception:
         logging.exception("Media download/preparation/upload failed: platform=%s", platform)

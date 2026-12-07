@@ -285,6 +285,13 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [3, 2])
             self.assertIn("-nofind_stream_info", run.call_args.args[0])
 
+    def test_portrait_cover_uses_the_same_aspect_ratio_with_a_short_deadline(self):
+        jpeg = b"\xff\xd8\xffpreview"
+        with patch.object(converter.subprocess, "run", return_value=SimpleNamespace(stdout=jpeg)) as run:
+            self.assertEqual(converter.video_cover("portrait.mp4", width=720, height=1280), jpeg)
+        self.assertIn("scale=180:320,setsar=1", run.call_args.args[0])
+        self.assertEqual(run.call_args.kwargs["timeout"], 2)
+
     def test_rotated_anamorphic_original_requires_a_square_pixel_preview(self):
         original = {
             "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "level": 31,
@@ -384,6 +391,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(media, "save_cached_media") as save,
                 patch.object(media, "download_instagram", AsyncMock(return_value=str(path))) as download,
                 patch.object(media, "prepare_video", return_value=(str(path), {"width": 360, "height": 640}, True)),
+                patch.object(media, "video_cover", return_value=b"preview"),
                 patch.object(media, "increment_download") as increment,
             ):
                 await media.handle_links(message)
@@ -391,6 +399,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
         download.assert_awaited_once()
         self.assertEqual(message.answer_video.await_count, 2)
         self.assertEqual(message.answer_video.await_args.kwargs["height"], 640)
+        self.assertEqual(message.answer_video.await_args.kwargs["cover"].data, b"preview")
         self.assertEqual(save.call_args.args[-3:], ("newid", "video", True))
         increment.assert_called_once_with(123)
 

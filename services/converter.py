@@ -11,6 +11,7 @@ PROBE_TIMEOUT = 3
 HEADER_PROBE_TIMEOUT = 2
 REMUX_TIMEOUT = 3
 TRANSCODE_TIMEOUT = 12
+COVER_TIMEOUT = 2
 
 
 def _probe(path, *, headers_only=False):
@@ -127,6 +128,30 @@ def _convert_video(path, copy_video, copy_audio):
     if os.path.exists(output_path):
         os.remove(output_path)
     return path
+
+
+def video_cover(path: str, *, width: int, height: int) -> bytes | None:
+    """Extract one optional preview frame without changing the upload video."""
+    if max(width, height) > 20 * min(width, height):
+        return None
+    scale = min(320 / max(width, height), 1)
+    cover_width = max(2, 2 * round(width * scale / 2))
+    cover_height = max(2, 2 * round(height * scale / 2))
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-i", path,
+                "-map", "0:V:0", "-frames:v", "1", "-filter_threads", "1",
+                "-vf", f"scale={cover_width}:{cover_height},setsar=1",
+                "-c:v", "mjpeg", "-threads", "1", "-q:v", "5", "-f", "image2pipe", "pipe:1",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=COVER_TIMEOUT, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.stdout.startswith(b"\xff\xd8\xff") and len(result.stdout) < 200_000:
+        return result.stdout
+    return None
 
 
 def prepare_video(path: str) -> tuple[str, dict[str, int], bool]:
